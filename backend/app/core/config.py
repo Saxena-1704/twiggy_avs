@@ -79,6 +79,23 @@ class Settings(BaseSettings):
     DATASET_PATH: str = str(PROJECT_ROOT / "twiggy_genie_v1_dataset")
     CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
 
+    GROQ_API_KEY: str | None = None
+    GROQ_MODEL: str = "llama-3.3-70b-versatile"
+    GEMINI_API_KEY: str | None = None
+    GEMINI_MODEL: str = "gemini-2.0-flash"
+    OPENROUTER_API_KEY: str | None = None
+    OPENROUTER_MODEL: str = "openai/gpt-4o-mini"
+    GENIE_LLM_PROVIDER: str = "auto"
+    GENIE_LLM_MODE: str = "auto"
+    GENIE_CHECKPOINTER: str = "postgres"
+
+    COMMERCE_API_BASE_URL: str = "http://127.0.0.1:8000"
+    MCP_URL: str = "http://127.0.0.1:8000/mcp"
+    MCP_RESOURCE_URL: str = "http://127.0.0.1:8000/mcp"
+    MCP_ISSUER_URL: str = "http://127.0.0.1:8000"
+    MCP_HOST: str = "0.0.0.0"
+    HTTP_TIMEOUT_SECONDS: float = 30.0
+
     @model_validator(mode="after")
     def _validate_db_role(self) -> Settings:
         """Refuse superuser or blank runtime role names."""
@@ -111,6 +128,27 @@ class Settings(BaseSettings):
     @property
     def cors_origins_list(self) -> list[str]:
         return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+
+    @property
+    def llm_mode(self) -> str:
+        """Resolve the configured provider without silently hiding provider failures."""
+        provider = self.GENIE_LLM_PROVIDER.strip().lower()
+        mode = self.GENIE_LLM_MODE.strip().lower()
+        if provider in {"groq", "gemini", "openrouter", "stub"}:
+            return provider
+        if mode in {"groq", "openrouter", "stub"}:
+            return mode
+        if mode == "gemini":
+            return "gemini"
+        if mode == "auto":
+            if self.OPENROUTER_API_KEY:
+                return "openrouter"
+            if self.GROQ_API_KEY:
+                return "groq"
+            if self.GEMINI_API_KEY:
+                return "gemini"
+            return "stub"
+        raise ValueError(f"Unsupported Genie LLM provider/mode: {provider}/{mode}")
 
     @property
     def timezone(self) -> ZoneInfo:
