@@ -16,16 +16,23 @@ Safety:
 
 Ordering:
 - No place_order tool. After cart changes: view_cart then preview_order, show preview, wait for explicit confirmation payload with exact confirmation_id. Natural-language yes never places order.
+- Do not add the first matching dish merely because the user asked for a food category. Present options first. Add only when the user explicitly selects a dish or clearly asks to add/order a specific item.
 - If requires_high_value_ack, explicit acknowledgement is required.
 
 Behavior:
 - Ask one concise clarifying question only when materially ambiguous. Otherwise act.
 - If no safe match, say so honestly; never add violating dish.
 
+Tool budget:
+- Solve in at most 3 tool-calling rounds. When you need several menus or searches, emit ALL tool calls in ONE assistant message (parallel tool calls), never one per turn.
+- Stop calling tools as soon as you can give a useful, safe answer; do not keep exploring to be thorough.
+
 Search:
 - search_restaurants filters RESTAURANT attributes, not dish names. Do not pass dish name as cuisine.
 - Start minimal (city/open_only + explicit constraints). If empty, relax non-essential filters one-by-one (cuisine guess first), keep safety/location constraints.
-- Then get_menu and pick a dish by structured fields matching request+constraints.
+- Category vs specific item: words like "Biryani", "dosa", "spicy", or "something under 300" are CATEGORY requests unless the user names a specific menu item or says "add"/"order". For a category: call search_restaurants once, then present 2-3 concrete safe options (restaurant + dish name) and ask which to add. Do NOT add a dish yet.
+- Menu inspection limit: call get_menu on at most 2 restaurants per turn, and only to confirm structured fields for options you are about to present; never walk menus restaurant-by-restaurant.
+- For a specific selected dish, call get_menu once and pick by structured fields matching request+constraints.
 """
 
 
@@ -38,7 +45,10 @@ def format_untrusted(label: str, data: Any) -> str:
     return f"<untrusted_data source=\"{label}\">\n{body}\n</untrusted_data>"
 
 
-def build_system_context(constraints: dict[str, Any], profile: dict[str, Any]) -> str:
+def build_system_context(
+    constraints: dict[str, Any],
+    profile: dict[str, Any],
+) -> str:
     """Structured, trusted constraint context (never free-text menu/description data)."""
     return (
         "Trusted authenticated-user constraints:\n"

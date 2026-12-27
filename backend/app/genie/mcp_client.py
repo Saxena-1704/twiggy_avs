@@ -190,7 +190,6 @@ def summarize_tool_result(name: str, data: dict[str, Any], *, constraints: dict[
                     "threshold_inr",
                     "eta_minutes",
                     "travel_unknown",
-                    "preview",
                     "snapshot_hash",
                 )
                 if k in cleaned

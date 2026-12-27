@@ -18,6 +18,10 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, AnyMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from langchain_groq import ChatGroq
+try:
+    from langchain_google_genai import ChatGoogleGenerativeAI
+except ModuleNotFoundError:  # Optional until the Gemini provider is selected.
+    ChatGoogleGenerativeAI = None  # type: ignore[assignment,misc]
 from pydantic import Field
 
 from app.core.config import settings
@@ -76,6 +80,8 @@ class DeterministicStubLLM(BaseChatModel):
     constraints: dict[str, Any] = Field(default_factory=dict)
     profile: dict[str, Any] = Field(default_factory=dict)
     cart_snapshot: dict[str, Any] | None = None
+    candidate_restaurants: list[dict[str, Any]] = Field(default_factory=list)
+    candidate_dishes: list[dict[str, Any]] = Field(default_factory=list)
     model_name: str = "genie-deterministic-stub"
     allowed_tools: tuple[str, ...] = Field(default_factory=lambda: LLM_TOOL_NAMES)
 
@@ -217,6 +223,32 @@ class DeterministicStubLLM(BaseChatModel):
         last = _last_tool(messages)
         trace = _tool_messages(messages)
         tool_names = [n for n, _ in trace]
+        explicit_selection = bool(c.get("explicit_selection"))
+        menu_request = bool(c.get("menu_request"))
+
+        def restaurant_options(restaurants: list[dict[str, Any]]) -> str:
+            if not restaurants:
+                return "I couldn't find an open restaurant matching those constraints."
+            lines = ["I found these restaurant options:"]
+            for restaurant in restaurants[:5]:
+                lines.append(
+                    f"- {restaurant.get('name', 'Unknown')} · {restaurant.get('cuisine', 'varied')} · "
+                    f"rating {restaurant.get('rating', '—')} · ETA {restaurant.get('eta_minutes', '—')} min"
+                )
+            lines.append("Tell me which restaurant you want to explore.")
+            return "\n".join(lines)
+
+        def menu_options(dishes: list[dict[str, Any]]) -> str:
+            if not dishes:
+                return "I couldn't find a safe menu option matching that request."
+            lines = ["Here are suitable menu options:"]
+            for dish in dishes[:8]:
+                lines.append(
+                    f"- {dish.get('name', 'Unknown')} · Rs. {dish.get('price_inr', '—')} · "
+                    f"spice {dish.get('spice_level', '—')}/5"
+                )
+            lines.append("Tell me which dish you want and I can add it to your cart.")
+            return "\n".join(lines)
 
         if last is None:
             if c.get("order_action") in {"track", "cancel"}:
@@ -240,6 +272,29 @@ class DeterministicStubLLM(BaseChatModel):
                     )
                 if self._can("view_cart"):
                     return _tool_call("view_cart", {})
+            if menu_request and self.candidate_restaurants:
+                selected = self._choose_restaurant(self.candidate_restaurants, set())
+                if c.get("restaurant_query"):
+                    selected = next(
+                        (
+                            restaurant
+                            for restaurant in self.candidate_restaurants
+                            if c["restaurant_query"].lower() in str(restaurant.get("name") or "").lower()
+                        ),
+                        None,
+                    )
+                if selected is not None and (len(self.candidate_restaurants) == 1 or c.get("restaurant_query")) and self._can("get_menu"):
+                    return _tool_call("get_menu", {"restaurant_id": str(selected["id"])})
+                return AIMessage(content=restaurant_options(self.candidate_restaurants))
+            if explicit_selection and self.candidate_dishes and self._can("add_to_cart"):
+                dish = self._choose_dish(self.candidate_dishes)
+                if dish is None and c.get("reference_selection") and len(self.candidate_dishes) == 1:
+                    dish = self.candidate_dishes[0]
+                if dish is not None:
+                    return _tool_call(
+                        "add_to_cart",
+                        {"dish_id": str(dish["id"]), "quantity": int(c.get("quantity") or 1)},
+                    )
             if self._can("search_restaurants"):
                 return _tool_call("search_restaurants", self._search_args())
             return AIMessage(content="I'm unable to access the ordering tools right now.")
@@ -254,6 +309,8 @@ class DeterministicStubLLM(BaseChatModel):
 
         if name == "search_restaurants":
             restaurants = list(data.get("restaurants") or [])
+            if not explicit_selection:
+                return AIMessage(content=restaurant_options(restaurants))
             consumed = {
                 d.get("restaurant_id") or d.get("id")
                 for n, payload in trace
@@ -282,6 +339,8 @@ class DeterministicStubLLM(BaseChatModel):
                 if n == "get_menu"
             }
             dish = self._choose_dish(list(data.get("dishes") or []))
+            if not explicit_selection:
+                return AIMessage(content=menu_options(list(data.get("dishes") or [])))
             if dish is not None and self._can("add_to_cart"):
                 qty = int(c.get("quantity") or 1)
                 return _tool_call(
@@ -394,8 +453,10 @@ def get_chat_model(
     constraints: dict[str, Any] | None = None,
     profile: dict[str, Any] | None = None,
     cart_snapshot: dict[str, Any] | None = None,
+    candidate_restaurants: list[dict[str, Any]] | None = None,
+    candidate_dishes: list[dict[str, Any]] | None = None,
 ) -> BaseChatModel:
-    """Return a ChatGroq model or the deterministic stub planner."""
+    """Return the configured provider model or the explicit local stub."""
     selected = mode or settings.llm_mode
     if selected == "groq":
         if not settings.GROQ_API_KEY:
@@ -405,10 +466,34 @@ def get_chat_model(
             api_key=settings.GROQ_API_KEY,
             temperature=0,
         )
+    if selected == "gemini":
+        if ChatGoogleGenerativeAI is None:
+            raise RuntimeError("Install langchain-google-genai to use the Gemini provider")
+        if not settings.GEMINI_API_KEY:
+            raise ValueError("GEMINI_API_KEY is required when GENIE_LLM_PROVIDER=gemini")
+        return ChatGoogleGenerativeAI(
+            model=settings.GEMINI_MODEL,
+            google_api_key=settings.GEMINI_API_KEY,
+            temperature=0,
+        )
+    if selected == "openrouter":
+        try:
+            from langchain_openrouter import ChatOpenRouter
+        except ModuleNotFoundError as exc:
+            raise RuntimeError("Install langchain-openrouter to use the OpenRouter provider") from exc
+        if not settings.OPENROUTER_API_KEY:
+            raise ValueError("OPENROUTER_API_KEY is required when GENIE_LLM_PROVIDER=openrouter")
+        return ChatOpenRouter(
+            model=settings.OPENROUTER_MODEL,
+            api_key=settings.OPENROUTER_API_KEY,
+            temperature=0,
+        )
     if selected == "stub":
         return DeterministicStubLLM(
             constraints=constraints or {},
             profile=profile or {},
             cart_snapshot=cart_snapshot,
+            candidate_restaurants=candidate_restaurants or [],
+            candidate_dishes=candidate_dishes or [],
         )
     raise ValueError(f"Unsupported LLM mode: {selected}")

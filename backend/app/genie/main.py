@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import time
 import uuid
+import logging
 from typing import Any, AsyncIterator
 
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Request, status
@@ -21,9 +22,10 @@ from pydantic import BaseModel, Field
 from app.core.config import settings
 from app.genie.auth import AuthError, user_id_from_authorization
 from app.genie.events import ListEventSink, done_event, error_event, sse_frame
-from app.genie.graph import graph, stream_turn, thread_config
+from app.genie.graph import _root_exception, _unwrap_error, get_graph, graph, stream_turn, thread_config
 
 router = APIRouter(tags=["genie"])
+logger = logging.getLogger(__name__)
 
 
 class AuthContext(BaseModel):
@@ -61,8 +63,8 @@ def _sse(error: dict[str, Any], started: float) -> str:
     )
 
 
-def _checkpoint_owner_ok(auth: AuthContext, conversation_id: uuid.UUID) -> bool:
-    snapshot = graph.get_state(thread_config(auth.user_id, str(conversation_id)))
+async def _checkpoint_owner_ok(auth: AuthContext, conversation_id: uuid.UUID) -> bool:
+    snapshot = await get_graph().aget_state(thread_config(auth.user_id, str(conversation_id)))
     values = snapshot.values or {}
     owner = values.get("user_id")
     if owner and str(owner) != str(auth.user_id):
@@ -75,7 +77,7 @@ async def chat(
     body: ChatRequest, request: Request, auth: AuthContext = Depends(auth_context)
 ) -> StreamingResponse:
     """Stream SSE frames for one conversational turn or one confirmation resume."""
-    if not _checkpoint_owner_ok(auth, body.conversation_id):
+    if not await _checkpoint_owner_ok(auth, body.conversation_id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail={"code": "forbidden", "message": "Conversation belongs to another user"},
@@ -83,15 +85,16 @@ async def chat(
 
     async def event_stream() -> AsyncIterator[str]:
         started = time.perf_counter()
-        config = thread_config(auth.user_id, str(body.conversation_id))
-        snapshot = graph.get_state(config)
-        values = snapshot.values or {}
-        pending = values.get("pending_preview")
-        awaiting = bool(values.get("awaiting_confirmation")) and pending is not None
-        gateway_factory = getattr(request.app.state, "gateway_factory", None)
-        profile_fetcher = getattr(request.app.state, "profile_fetcher", None)
 
         try:
+            config = thread_config(auth.user_id, str(body.conversation_id))
+            snapshot = await get_graph().aget_state(config)
+            values = snapshot.values or {}
+            pending = values.get("pending_preview")
+            awaiting = bool(values.get("awaiting_confirmation")) and pending is not None
+            gateway_factory = getattr(request.app.state, "gateway_factory", None)
+            profile_fetcher = getattr(request.app.state, "profile_fetcher", None)
+
             if body.confirmation is not None:
                 if not awaiting:
                     yield _sse(
@@ -158,7 +161,18 @@ async def chat(
             ):
                 yield sse_frame(event_type, payload)
         except Exception as exc:  # pragma: no cover - safety net
-            yield _sse(error_event("internal_error", f"Unexpected agent error: {exc}"), started)
+            logger.exception(
+                "Genie SSE request failed user_id=%s conversation_id=%s root_type=%s root_message=%s",
+                auth.user_id,
+                body.conversation_id,
+                type(_root_exception(exc)).__name__,
+                str(_root_exception(exc)),
+            )
+            error = _unwrap_error(exc)
+            yield _sse(
+                error_event(error["code"], error["message"]),
+                started,
+            )
 
     return StreamingResponse(
         event_stream(),

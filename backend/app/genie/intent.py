@@ -70,6 +70,7 @@ STOPWORDS = frozenset({
     "they", "rs", "inr", "today", "now", "please", "am", "is", "are", "have",
     "peanut", "peanuts", "dairy", "gluten", "soy", "nuts",
     "tree", "shellfish", "minutes", "min", "mins", "delivery", "delivered",
+    "add", "cart", "basket", "this", "that", "it", "one", "more",
 })
 
 
@@ -231,6 +232,17 @@ def extract_constraints(message: str, profile: dict[str, Any] | None = None) -> 
     ):
         order_action = "track"
 
+    menu_request = bool(
+        re.search(r"\b(?:show|see|view|display|browse)\b.*\b(?:menu|options|dishes)\b", low)
+        or re.search(r"\bwhich restaurants?\b", low)
+    )
+    explicit_selection = bool(
+        re.search(r"\b(?:i'?ll|i will)\s+(?:take|have|get)\b", low)
+        or re.search(r"\b(?:add|put|buy|purchase)\b.*\b(?:cart|basket)\b", low)
+        or re.search(r"\b(?:order|get me)\b(?!\s+(?:food|something)\b)", low)
+    )
+    reference_selection = bool(re.search(r"\b(?:add|put)\s+(?:that|this|it)\b", low))
+
     # Approximate dish tokens (untrusted text, used only for structured matching).
     cleaned = low
     cleaned = re.sub(r"\bfrom\s+[A-Za-z0-9 &'\-]+", " ", text, flags=0).lower()
@@ -284,6 +296,9 @@ def extract_constraints(message: str, profile: dict[str, Any] | None = None) -> 
         "is_quantity_edit": is_quantity_edit,
         "is_cart_view": is_cart_view,
         "order_action": order_action,
+        "menu_request": menu_request,
+        "explicit_selection": explicit_selection,
+        "reference_selection": reference_selection,
         "is_vague": is_vague,
         "message": text,
     }

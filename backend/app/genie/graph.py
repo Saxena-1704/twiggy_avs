@@ -13,6 +13,7 @@ persistence is out of scope for this standalone service.
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 from contextlib import asynccontextmanager
@@ -45,9 +46,16 @@ from app.genie.llm import get_chat_model
 from app.genie.mcp_client import McpClient, McpGateway, McpToolError, summarize_tool_result
 from app.genie.prompt import SYSTEM_PROMPT, build_system_context, format_untrusted
 from app.genie.state import GenieState
+
+try:
+    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+except ModuleNotFoundError:  # Installed by the backend optional runtime dependency.
+    AsyncPostgresSaver = None  # type: ignore[assignment,misc]
 from app.genie.tools import build_llm_tools
 
 MAX_TOOL_ITERATIONS = 8
+MAX_GET_MENU_CALLS_PER_TURN = 2
+logger = logging.getLogger(__name__)
 
 
 def thread_config(user_id: str, conversation_id: str) -> dict[str, Any]:
@@ -93,7 +101,7 @@ def _stream_text(text: str, config: RunnableConfig) -> None:
 def _emit_preview_once(preview: dict[str, Any], config: RunnableConfig) -> None:
     """Emit a preview frame once per confirmation_id per request."""
     configurable = config.setdefault("configurable", {})
-    emitted: set[str] = configurable.setdefault("emitted_previews", set())
+    emitted: set[str] = configurable.setdefault("_node_emitted_previews", set())
     cid = str(preview.get("confirmation_id") or "")
     if cid and cid not in emitted:
         emitted.add(cid)
@@ -139,10 +147,30 @@ def _latest_human_text(state: GenieState) -> str:
     return ""
 
 
+def _root_exception(exc: BaseException) -> BaseException:
+    """Return the innermost useful exception from an AnyIO ExceptionGroup."""
+    if isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        # A transport task group normally has one failing child. If it has
+        # several, retain the first deterministic child and log the complete
+        # group below.
+        return _root_exception(exc.exceptions[0])
+    return exc
+
+
 def _unwrap_error(exc: Exception) -> dict[str, Any]:
     if isinstance(exc, McpToolError):
         return exc.as_dict()
-    return {"code": "internal_error", "message": str(exc), "status_code": 500, "details": {}}
+    root = _root_exception(exc)
+    if isinstance(root, (httpx.HTTPError, ConnectionError, TimeoutError, OSError)):
+        code = "mcp_transport_error"
+        message = "Genie could not connect to the commerce tools. Please try again."
+    elif root.__class__.__module__.split(".", 1)[0] in {"psycopg", "sqlalchemy"}:
+        code = "checkpoint_error"
+        message = "Genie could not load the conversation state. Please try again."
+    else:
+        code = "internal_error"
+        message = "Genie could not complete this request. Please try again."
+    return {"code": code, "message": message, "status_code": 500, "details": {}}
 
 
 async def load_profile(state: GenieState, config: RunnableConfig) -> dict[str, Any]:
@@ -233,7 +261,25 @@ async def view_cart(state: GenieState, config: RunnableConfig) -> dict[str, Any]
 
 
 async def view_cart_check(state: GenieState, config: RunnableConfig) -> dict[str, Any]:
-    return await _do_view_cart(state, config)
+    result = await _do_view_cart(state, config)
+    constraints = state.get("constraints") or {}
+    cart = result.get("cart_snapshot") or {}
+    items = cart.get("items") or []
+    if constraints.get("is_quantity_edit") and not items:
+        q = "Which item would you like me to change the quantity for? Please tell me the dish (and restaurant if you know it)."
+        return {**result, "clarification_question": q, "response_text": q}
+    if constraints.get("is_cart_view") and not result.get("response_text"):
+        items = list(cart.get("items") or [])
+        if not items:
+            text = "Your cart is currently empty."
+        else:
+            lines = [f"Your cart has {len(items)} item(s):"]
+            for item in items:
+                lines.append(f"- {item.get('quantity', 1)}x {item.get('dish_name', 'item')} (Rs. {item.get('line_subtotal_inr', item.get('unit_price_inr', '0.00'))})")
+            lines.append(f"Total: Rs. {cart.get('total_inr', '0.00')}")
+            text = "\n".join(lines)
+        return {**result, "response_text": text}
+    return result
 
 
 def after_view_cart_check(state: GenieState) -> str:
@@ -340,21 +386,77 @@ def _prepare_messages(messages: list[Any], *, wrap_untrusted: bool, constraints:
     return prepared[-8:]
 
 
+def _coerce_int(value: Any) -> int | None:
+    try:
+        if value is None or isinstance(value, bool):
+            return None
+        return int(value)
+    except Exception:
+        return None
+
+
+def _normalize_usage(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    prompt = _coerce_int(raw.get("prompt_tokens"))
+    completion = _coerce_int(raw.get("completion_tokens"))
+    total = _coerce_int(raw.get("total_tokens"))
+    if prompt is None:
+        prompt = _coerce_int(raw.get("input_tokens"))
+    if completion is None:
+        completion = _coerce_int(raw.get("output_tokens"))
+    if total is None and prompt is not None and completion is not None:
+        total = prompt + completion
+    available = any(v is not None for v in (prompt, completion, total))
+    if not available:
+        return {}
+    out: dict[str, Any] = {"available": True}
+    if prompt is not None:
+        out["prompt_tokens"] = prompt
+    if completion is not None:
+        out["completion_tokens"] = completion
+    if total is not None:
+        out["total_tokens"] = total
+    return out
+
+
+def _extract_usage(message: Any) -> dict[str, Any]:
+    candidates: list[Any] = []
+    if message is None:
+        return {}
+    candidates.append(getattr(message, "usage_metadata", None))
+    meta = getattr(message, "response_metadata", None)
+    if isinstance(meta, dict):
+        candidates.append(meta.get("token_usage"))
+        candidates.append(meta.get("usage"))
+        candidates.append(meta.get("usage_metadata"))
+    add = getattr(message, "additional_kwargs", None)
+    if isinstance(add, dict):
+        candidates.append(add.get("usage"))
+        candidates.append(add.get("token_usage"))
+    for cand in candidates:
+        norm = _normalize_usage(cand)
+        if norm:
+            return norm
+    return {}
+
+
 async def _stream_ai(bound: Any, chat_messages: list[Any]) -> tuple[AIMessage, dict[str, Any]]:
     """Stream an LLM response, returning the assembled message and usage metadata."""
     accumulated: Any = None
     usage: dict[str, Any] = {}
     async for chunk in bound.astream(chat_messages):
         accumulated = chunk if accumulated is None else accumulated + chunk
-        meta = getattr(chunk, "usage_metadata", None)
-        if isinstance(meta, dict) and meta:
-            usage = meta
+        chunk_usage = _extract_usage(chunk)
+        if chunk_usage:
+            usage = chunk_usage
     if accumulated is None:
         return AIMessage(content=""), usage
+    final_usage = _extract_usage(accumulated) or usage
     return AIMessage(
         content=accumulated.content or "",
         tool_calls=list(getattr(accumulated, "tool_calls", []) or []),
-    ), usage
+    ), final_usage
 
 
 async def tool_agent(state: GenieState, config: RunnableConfig) -> dict[str, Any]:
@@ -369,12 +471,17 @@ async def tool_agent(state: GenieState, config: RunnableConfig) -> dict[str, Any
 
     constraints = state.get("constraints") or {}
     profile = state.get("profile") or {}
+    candidate_restaurants = list(state.get("candidate_restaurants") or [])
+    candidate_dishes = list(state.get("candidate_dishes") or [])
     mode = config.get("configurable", {}).get("llm_mode") or settings.llm_mode
+    wrap_untrusted = mode != "stub"
     llm = get_chat_model(
         mode=mode,
         constraints=constraints,
         profile=profile,
         cart_snapshot=state.get("cart_snapshot"),
+        candidate_restaurants=candidate_restaurants,
+        candidate_dishes=candidate_dishes,
     )
     tools = build_llm_tools(gateway, emit=emit, config=config)
     tools_by_name = {t.name: t for t in tools}
@@ -382,7 +489,7 @@ async def tool_agent(state: GenieState, config: RunnableConfig) -> dict[str, Any
 
     system_content = SYSTEM_PROMPT + "\n\n" + build_system_context(constraints, profile)
     chat_messages: list[Any] = [SystemMessage(content=system_content)] + _prepare_messages(
-        state.get("messages") or [], wrap_untrusted=(mode == "groq"), constraints=constraints
+        state.get("messages") or [], wrap_untrusted=wrap_untrusted, constraints=constraints
     )
 
     tool_trace = list(state.get("tool_trace") or [])
@@ -394,9 +501,11 @@ async def tool_agent(state: GenieState, config: RunnableConfig) -> dict[str, Any
     tool_call_count = 0
     last_tool_name: str | None = None
     preview_since_edit = False
+    get_menu_calls = 0
 
     async def _execute(name: str, args: dict[str, Any], call_id: str) -> dict[str, Any]:
         nonlocal cart_snapshot, pending_preview, tool_call_count, last_tool_name, preview_since_edit
+        nonlocal candidate_restaurants, candidate_dishes
         tool_call_count += 1
         last_tool_name = name
         if name == "place_order":
@@ -418,6 +527,11 @@ async def tool_agent(state: GenieState, config: RunnableConfig) -> dict[str, Any
             err_obj = result.get("error") or {}
             emit("error", error_event(str(err_obj.get("code") or "tool_error"), str(err_obj.get("message") or "Tool failed")))
         if isinstance(result, dict) and result.get("ok", True):
+            if name == "search_restaurants":
+                candidate_restaurants = list(result.get("restaurants") or [])
+                candidate_dishes = []
+            elif name == "get_menu":
+                candidate_dishes = list(result.get("dishes") or [])
             if isinstance(result.get("cart"), dict):
                 cart_snapshot = result["cart"]
                 emit("cart", cart_event(cart_snapshot))
@@ -454,24 +568,82 @@ async def tool_agent(state: GenieState, config: RunnableConfig) -> dict[str, Any
         if iter_usage:
             usage = iter_usage
         chat_messages.append(ai_message)
-        calls = list(ai_message.tool_calls or [])
-        if not calls:
+        all_calls = list(ai_message.tool_calls or [])
+        if not all_calls:
+            # Deterministic safety net: never finish a turn after a cart mutation
+            # without a fresh preview (confirmation still required to place).
+            if pending_preview is None and (last_tool_name == "add_to_cart" or (last_tool_name == "view_cart" and not preview_since_edit and not constraints.get("is_cart_view"))):
+                for name, args in (("view_cart", {}), ("preview_order", {})):
+                    if name in tools_by_name:
+                        result = await _execute(name, args, f"det_{name}")
+                        chat_messages.append(
+                            ToolMessage(
+                                content=json.dumps(_compact_tool_content_for_llm(name, result) if isinstance(result, dict) else result, ensure_ascii=False, default=str),
+                                name=name,
+                                tool_call_id=f"det_{name}",
+                            )
+                        )
+                if pending_preview is not None:
+                    response_text = str(pending_preview.get("preview") or "") + (
+                        "\nPlease confirm explicitly using the preview confirmation; I have not placed the order yet."
+                    )
+                    _stream_text(response_text, config)
+                    return {
+                        "response_text": response_text,
+                        "tool_trace": tool_trace,
+                        "cart_snapshot": cart_snapshot,
+                        "candidate_restaurants": candidate_restaurants,
+                        "candidate_dishes": candidate_dishes,
+                        "pending_preview": pending_preview,
+                        "awaiting_confirmation": pending_preview is not None,
+                        "llm_calls": llm_calls,
+                        "tool_call_count": tool_call_count,
+                        "usage": usage,
+                    }
             response_text = str(ai_message.content or "")
+            _stream_text(response_text, config)
             return {
-                "messages": [AIMessage(content=response_text)],
                 "response_text": response_text,
                 "tool_trace": tool_trace,
                 "cart_snapshot": cart_snapshot,
+                "candidate_restaurants": candidate_restaurants,
+                "candidate_dishes": candidate_dishes,
                 "pending_preview": pending_preview,
                 "awaiting_confirmation": pending_preview is not None,
                 "llm_calls": llm_calls,
                 "tool_call_count": tool_call_count,
                 "usage": usage,
             }
-        for call in calls:
+        capped_ids: set[str] = set()
+        for call in all_calls:
+            cid = str(call.get("id") or f"call_{iteration}")
+            if str(call.get("name") or "") == "get_menu":
+                if get_menu_calls >= MAX_GET_MENU_CALLS_PER_TURN:
+                    capped_ids.add(cid)
+                else:
+                    get_menu_calls += 1
+        for call in all_calls:
             name = str(call.get("name") or "")
             args = call.get("args") or {}
             call_id = str(call.get("id") or f"call_{iteration}")
+            if call_id in capped_ids:
+                chat_messages.append(
+                    ToolMessage(
+                        content=json.dumps(
+                            {
+                                "ok": False,
+                                "error": {
+                                    "code": "menu_inspection_limit",
+                                    "message": "Menu inspection limit reached for this turn; present options from what you already retrieved or ask the user to pick a restaurant.",
+                                },
+                            },
+                            ensure_ascii=False,
+                        ),
+                        name="get_menu",
+                        tool_call_id=call_id,
+                    )
+                )
+                continue
             sig = _tool_sig(name, args)
             if sig in seen_tool_calls:
                 result = {
@@ -526,7 +698,9 @@ async def tool_agent(state: GenieState, config: RunnableConfig) -> dict[str, Any
                     if empty_searches >= 3:
                         chat_messages.append(
                             ToolMessage(
-                                content=json.dumps(_compact_tool_content_for_llm(name, result), ensure_ascii=False, default=str),
+                                content=format_untrusted(name, _compact_tool_content_for_llm(name, result))
+                                if wrap_untrusted
+                                else json.dumps(_compact_tool_content_for_llm(name, result), ensure_ascii=False, default=str),
                                 name=name,
                                 tool_call_id=call_id,
                             )
@@ -541,6 +715,8 @@ async def tool_agent(state: GenieState, config: RunnableConfig) -> dict[str, Any
                             "response_text": response_text,
                             "tool_trace": tool_trace,
                             "cart_snapshot": cart_snapshot,
+                            "candidate_restaurants": candidate_restaurants,
+                            "candidate_dishes": candidate_dishes,
                             "pending_preview": pending_preview,
                             "awaiting_confirmation": pending_preview is not None,
                             "llm_calls": llm_calls,
@@ -550,7 +726,9 @@ async def tool_agent(state: GenieState, config: RunnableConfig) -> dict[str, Any
             compact_for_llm = _compact_tool_content_for_llm(name, result) if isinstance(result, dict) else result
             chat_messages.append(
                 ToolMessage(
-                    content=json.dumps(compact_for_llm, ensure_ascii=False, default=str),
+                    content=format_untrusted(name, compact_for_llm)
+                    if wrap_untrusted
+                    else json.dumps(compact_for_llm, ensure_ascii=False, default=str),
                     name=name,
                     tool_call_id=call_id,
                 )
@@ -569,6 +747,40 @@ async def tool_agent(state: GenieState, config: RunnableConfig) -> dict[str, Any
                     )
                 )
 
+    if pending_preview is None and tool_call_count > 0:
+        chat_messages.append(
+            HumanMessage(
+                content=(
+                    "Tool round limit reached. Stop calling tools now. Using only the tool "
+                    "results already in this conversation, give a concise, safe answer: "
+                    "list concrete options you actually saw or ask one focused clarifying "
+                    "question. Never invent IDs or prices, and never add or place an order."
+                )
+            )
+        )
+        try:
+            final_message, final_usage = await _stream_ai(bound, chat_messages)
+            llm_calls += 1
+            if final_usage:
+                usage = final_usage
+            final_text = str(final_message.content or "").strip()
+            if not list(final_message.tool_calls or []) and final_text:
+                _stream_text(final_text, config)
+                return {
+                    "response_text": final_text,
+                    "tool_trace": tool_trace,
+                    "cart_snapshot": cart_snapshot,
+                    "candidate_restaurants": candidate_restaurants,
+                    "candidate_dishes": candidate_dishes,
+                    "pending_preview": pending_preview,
+                    "awaiting_confirmation": pending_preview is not None,
+                    "llm_calls": llm_calls,
+                    "tool_call_count": tool_call_count,
+                    "usage": usage,
+                }
+        except Exception:
+            pass
+
     if pending_preview is not None:
         response_text = str(pending_preview.get("preview") or "") + (
             "\nPlease confirm explicitly using the preview confirmation; I have not placed the order yet."
@@ -580,10 +792,11 @@ async def tool_agent(state: GenieState, config: RunnableConfig) -> dict[str, Any
         )
     _stream_text(response_text, config)
     return {
-        "messages": [AIMessage(content=response_text)],
         "response_text": response_text,
         "tool_trace": tool_trace,
         "cart_snapshot": cart_snapshot,
+        "candidate_restaurants": candidate_restaurants,
+        "candidate_dishes": candidate_dishes,
         "pending_preview": pending_preview,
         "awaiting_confirmation": pending_preview is not None,
         "llm_calls": llm_calls,
@@ -762,7 +975,7 @@ async def respond(state: GenieState, config: RunnableConfig) -> dict[str, Any]:
     return {"response_text": text}
 
 
-def build_graph() -> Any:
+def build_graph(checkpointer: Any | None = None) -> Any:
     builder = StateGraph(GenieState)
     builder.add_node("load_profile", load_profile)
     builder.add_node("extract_constraints", extract_constraints)
@@ -802,10 +1015,32 @@ def build_graph() -> Any:
     )
     builder.add_edge("place_order_node", END)
     builder.add_edge("respond", END)
-    return builder.compile(checkpointer=InMemorySaver())
+    return builder.compile(checkpointer=checkpointer or InMemorySaver())
 
 
 graph = build_graph()
+
+
+def get_graph() -> Any:
+    return graph
+
+
+@asynccontextmanager
+async def configure_persistent_graph() -> AsyncIterator[Any]:
+    """Use the async PostgreSQL saver for LangGraph's async execution path."""
+    global graph
+    if settings.GENIE_CHECKPOINTER.strip().lower() == "memory":
+        yield None
+        return
+    if AsyncPostgresSaver is None:
+        raise RuntimeError(
+            "GENIE_CHECKPOINTER=postgres requires langgraph-checkpoint-postgres with AsyncPostgresSaver"
+        )
+    uri = settings.DB_RUNTIME_URL.replace("postgresql+psycopg://", "postgresql://", 1)
+    async with AsyncPostgresSaver.from_conn_string(uri) as checkpointer:
+        await checkpointer.setup()
+        graph = build_graph(checkpointer)
+        yield checkpointer
 
 
 def map_stream_chunk(mode: str, data: Any, emitted_tokens: set[int]) -> list[tuple[str, dict[str, Any]]]:
@@ -853,17 +1088,22 @@ async def stream_turn(
             "emitted_previews": set(),
         }
     )
-    model_name = settings.GROQ_MODEL if (llm_mode or settings.llm_mode) == "groq" else "genie-deterministic-stub"
+    selected_mode = llm_mode or settings.llm_mode
+    model_name = {
+        "groq": settings.GROQ_MODEL,
+        "gemini": settings.GEMINI_MODEL,
+        "openrouter": settings.OPENROUTER_MODEL,
+    }.get(selected_mode, "genie-deterministic-stub")
     usage: dict[str, Any] = {}
     tool_call_count = 0
     seen_tool_event_ids: set[tuple[str, str]] = set()
     try:
         async with acquire_gateway(access_token, config) as gateway:
             config["configurable"]["gateway"] = gateway
-            async for mode, data in graph.astream(
+            async for mode, data in get_graph().astream(
                 graph_input,
                 config,
-                stream_mode=["messages", "custom", "updates"],
+                stream_mode=["custom", "updates"],
             ):
                 for event_type, payload in map_stream_chunk(mode, data, set()):
                     if event_type in {"tool_call", "tool_result"}:
@@ -880,20 +1120,35 @@ async def stream_turn(
                             continue
                         seen.add(cid)
                     yield event_type, payload
-        state = graph.get_state(config)
+        state = await get_graph().aget_state(config)
         values = state.values or {}
         usage = values.get("usage") or usage
     except Exception as exc:
+        logger.exception(
+            "Genie turn failed user_id=%s conversation_id=%s root_type=%s root_message=%s",
+            user_id,
+            conversation_id,
+            type(_root_exception(exc)).__name__,
+            str(_root_exception(exc)),
+        )
         err = _unwrap_error(exc)
-        error_emitted = True
         yield "error", error_event(err["code"], err["message"])
     latency_ms = int((time.perf_counter() - started) * 1000)
+    usage_out: dict[str, Any] = {"model": str((usage or {}).get("model") or model_name)}
+    if isinstance(usage, dict) and usage:
+        # preserve explicit availability/null semantics; do not fabricate zeros
+        usage_out["available"] = bool(usage.get("available", any(usage.get(k) is not None for k in ("prompt_tokens","completion_tokens","total_tokens"))))
+        usage_out["prompt_tokens"] = usage.get("prompt_tokens")
+        usage_out["completion_tokens"] = usage.get("completion_tokens")
+        usage_out["total_tokens"] = usage.get("total_tokens")
+        for k, v in usage.items():
+            if k not in usage_out:
+                usage_out[k] = v
+    else:
+        usage_out.update({"available": False, "prompt_tokens": None, "completion_tokens": None, "total_tokens": None})
+    # Back-compat: if provider gave numbers as missing but old code assumed ints, keep None (not 0).
     yield "done", {
-        "usage": {
-            "prompt_tokens": int(usage.get("prompt_tokens") or 0),
-            "completion_tokens": int(usage.get("completion_tokens") or 0),
-            "model": str(usage.get("model") or model_name),
-        },
+        "usage": usage_out,
         "tool_call_count": tool_call_count,
         "latency_ms": latency_ms,
     }

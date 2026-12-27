@@ -81,7 +81,13 @@ class Settings(BaseSettings):
 
     GROQ_API_KEY: str | None = None
     GROQ_MODEL: str = "llama-3.3-70b-versatile"
+    GEMINI_API_KEY: str | None = None
+    GEMINI_MODEL: str = "gemini-2.0-flash"
+    OPENROUTER_API_KEY: str | None = None
+    OPENROUTER_MODEL: str = "openai/gpt-4o-mini"
+    GENIE_LLM_PROVIDER: str = "auto"
     GENIE_LLM_MODE: str = "auto"
+    GENIE_CHECKPOINTER: str = "postgres"
 
     COMMERCE_API_BASE_URL: str = "http://127.0.0.1:8000"
     MCP_URL: str = "http://127.0.0.1:8000/mcp"
@@ -125,13 +131,24 @@ class Settings(BaseSettings):
 
     @property
     def llm_mode(self) -> str:
-        """auto = Groq when a key is configured, otherwise the deterministic stub."""
+        """Resolve the configured provider without silently hiding provider failures."""
+        provider = self.GENIE_LLM_PROVIDER.strip().lower()
         mode = self.GENIE_LLM_MODE.strip().lower()
-        if mode in {"groq", "stub"}:
+        if provider in {"groq", "gemini", "openrouter", "stub"}:
+            return provider
+        if mode in {"groq", "openrouter", "stub"}:
             return mode
+        if mode == "gemini":
+            return "gemini"
         if mode == "auto":
-            return "groq" if self.GROQ_API_KEY else "stub"
-        raise ValueError(f"Unsupported GENIE_LLM_MODE: {self.GENIE_LLM_MODE}")
+            if self.OPENROUTER_API_KEY:
+                return "openrouter"
+            if self.GROQ_API_KEY:
+                return "groq"
+            if self.GEMINI_API_KEY:
+                return "gemini"
+            return "stub"
+        raise ValueError(f"Unsupported Genie LLM provider/mode: {provider}/{mode}")
 
     @property
     def timezone(self) -> ZoneInfo:

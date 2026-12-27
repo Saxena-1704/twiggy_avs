@@ -17,6 +17,10 @@ class GenieState(TypedDict, total=False):
     constraints: dict[str, Any]
     tool_trace: list[dict[str, Any]]
     cart_snapshot: dict[str, Any] | None
+    candidate_restaurants: list[dict[str, Any]]
+    candidate_dishes: list[dict[str, Any]]
+    selected_restaurant: dict[str, Any] | None
+    selected_dish: dict[str, Any] | None
     pending_preview: dict[str, Any] | None
     awaiting_confirmation: bool
     confirm_approval: dict[str, Any] | None

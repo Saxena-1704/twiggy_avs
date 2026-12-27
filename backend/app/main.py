@@ -12,6 +12,7 @@ from app.api import auth, cart, catalog, eval as eval_routes, orders, profile
 from app.core.config import settings
 from app.core.errors import install_error_handlers
 from app.genie.main import router as genie_router
+from app.genie.graph import configure_persistent_graph
 from app.mcp_server.main import create_mcp_components
 
 
@@ -23,8 +24,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.mcp_client = commerce_client
     app.mount("/", mcp_app)
     try:
-        async with mcp.session_manager.run():
-            yield
+        async with configure_persistent_graph():
+            async with mcp.session_manager.run():
+                yield
     finally:
         await commerce_client.__aexit__(None, None, None)
 

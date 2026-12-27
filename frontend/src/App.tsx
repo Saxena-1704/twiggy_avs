@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type CSSProperties, type Dispatch, type FormEvent, type ReactNode, type SetStateAction } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import {
   ArrowUpRight, Bot, ChevronDown, ChevronRight, CircleUserRound, Clock3, Compass, Leaf,
@@ -80,17 +80,21 @@ function PageHeader({ eyebrow, title, subtitle, action }: { eyebrow: string; tit
   return <div className="page-header"><div><span className="eyebrow">{eyebrow}</span><h1>{title}</h1><p>{subtitle}</p></div>{action}</div>
 }
 
-function GeniePage({ cart, setPage, onAuth }: { cart: Cart | null; setPage: (page: Page) => void; onAuth: () => void }) {
+function GeniePage({ cart, setCart, setPage, onAuth }: { cart: Cart | null; setCart: (cart: Cart) => void; setPage: (page: Page) => void; onAuth: () => void }) {
   const [input, setInput] = useState('')
   const [messages, setMessages] = useState<ChatMessage[]>([{ from: 'genie', text: 'Hi, I’m Genie. Tell me the mood, the budget, or just the very specific thing you can’t stop thinking about.' }])
   const [busy, setBusy] = useState(false)
+  const [activity, setActivity] = useState('')
+  const [preview, setPreview] = useState<{ confirmation_id: string; preview: string; total_inr: string; requires_high_value_ack: boolean; expires_at: string } | null>(null)
+  const [discovery, setDiscovery] = useState<{ restaurants?: Array<{ name: string; cuisine: string; rating: number; eta_minutes?: number }>; dishes?: Array<{ name: string; price_inr: number; spice_level: number }> }>({})
   const conversationId = useMemo(() => crypto.randomUUID(), [])
+
   if (!getToken()) {
     return <main className="app-page narrow-page"><PageHeader eyebrow="Genie · sign in required" title={<>Your edible<br /><em>co-pilot is waiting.</em></>} subtitle="Sign in so Genie can use your profile, cart, and ordering permissions." action={<button className="primary-button" onClick={onAuth}>Sign in to Genie <ArrowUpRight size={15} /></button>} /><div className="empty-state panel"><Bot size={30} /><h2>Connect your Twiggy account</h2><p>Genie cannot safely search, edit a cart, or place an order without an authenticated user session.</p></div></main>
   }
-  const send = async (text = input) => {
-    if (!text.trim() || busy) return
-    setInput(''); setMessages((current) => [...current, { id: crypto.randomUUID(), from: 'you', text }]); setBusy(true)
+
+  const streamTurn = async (body: Parameters<typeof api.chat>[0], showUser = false) => {
+    if (showUser) setMessages((current) => [...current, { id: crypto.randomUUID(), from: 'you', text: body.message }])
     const responseId = crypto.randomUUID()
     let responseText = ''
     const updateResponse = (chunk: string, replace = false) => {
@@ -102,28 +106,48 @@ function GeniePage({ cart, setPage, onAuth }: { cart: Cart | null; setPage: (pag
         return current.map((message, index) => index === existing ? { ...message, text: responseText } : message)
       })
     }
-    try {
-      await api.chat({ conversation_id: conversationId, message: text }, (event, data) => {
-        const payload = data as { delta?: string; message?: string; text?: string; content?: string; question?: string }
-        if (event === 'token') updateResponse(payload.delta ?? payload.text ?? payload.content ?? '')
-        if ((event === 'assistant' || event === 'message' || event === 'final') && !responseText) updateResponse(payload.message ?? payload.text ?? payload.content ?? '', true)
-      })
-    } catch (err) {
-      const apiError = err instanceof ApiError ? err : null
-      if (apiError?.status === 401 || apiError?.status === 403) {
-        clearToken()
-        setMessages((current) => [...current, { from: 'genie', text: 'Your Twiggy session is no longer valid. Please sign in again.' }])
-        onAuth()
-      } else {
-        setMessages((current) => [...current, { from: 'genie', text: apiError?.message ?? 'Genie could not reach the ordering service. Please try again.' }])
+    await api.chat(body, (event, data) => {
+      const payload = data as { delta?: string; message?: string; text?: string; content?: string; summary?: { restaurants?: typeof discovery.restaurants; dishes?: typeof discovery.dishes }; name?: string; cart?: Cart; confirmation_id?: string; preview?: string; total_inr?: string; requires_high_value_ack?: boolean; expires_at?: string; order?: { id?: string; status?: string } }
+      if (event === 'token') updateResponse(payload.delta ?? payload.text ?? payload.content ?? '')
+      if ((event === 'assistant' || event === 'message' || event === 'final') && !responseText) updateResponse(payload.message ?? payload.text ?? payload.content ?? '', true)
+      if (event === 'tool_call') setActivity(`Genie is checking ${payload.name ?? 'the ordering tools'}…`)
+      if (event === 'tool_result') {
+        setActivity(`${payload.name ?? 'Tool'} completed`)
+        if (payload.summary?.restaurants || payload.summary?.dishes) setDiscovery({ restaurants: payload.summary.restaurants, dishes: payload.summary.dishes })
       }
-    }
-    setBusy(false)
+      if (event === 'cart' && payload.cart) setCart(payload.cart)
+      if (event === 'preview' && payload.confirmation_id) setPreview({ confirmation_id: payload.confirmation_id, preview: payload.preview ?? '', total_inr: payload.total_inr ?? '0.00', requires_high_value_ack: Boolean(payload.requires_high_value_ack), expires_at: payload.expires_at ?? '' })
+      if (event === 'order') { setPreview(null); setActivity('Order placed successfully') }
+    })
   }
+
+  const send = async (text = input) => {
+    if (!text.trim() || busy) return
+    setInput(''); setBusy(true); setActivity('Genie is thinking…')
+    try { await streamTurn({ conversation_id: conversationId, message: text }, true) }
+    catch (err) {
+      const apiError = err instanceof ApiError ? err : null
+      if (apiError?.status === 401 || apiError?.status === 403) { clearToken(); updateSessionMessage(setMessages); onAuth() }
+      else setMessages((current) => [...current, { from: 'genie', text: apiError?.message ?? 'Genie could not reach the ordering service. Please try again.' }])
+    } finally { setBusy(false); setActivity('') }
+  }
+
+  const confirmOrder = async () => {
+    if (!preview || busy) return
+    setBusy(true); setActivity('Submitting your confirmation…')
+    try { await streamTurn({ conversation_id: conversationId, message: '', confirmation: { confirmation_id: preview.confirmation_id, approved: true, high_value_acknowledged: preview.requires_high_value_ack } }) }
+    catch (err) { setMessages((current) => [...current, { from: 'genie', text: err instanceof Error ? err.message : 'The order could not be placed.' }]) }
+    finally { setBusy(false); setActivity('') }
+  }
+
   const suggestions = ['Something spicy, under ₹300', 'A Jain dinner for two', 'Surprise me with dessert']
   return <main className="app-page genie-page"><PageHeader eyebrow="Genie · your edible co-pilot" title={<>Say the thing.<br /><em>We’ll find the feeling.</em></>} subtitle="Natural language in. A thoughtful order out." action={<button className="soft-button" onClick={() => setPage('cart')}><ShoppingBag size={16} /> {cart?.items.length ?? 0} items</button>} />
-    <div className="genie-layout"><section className="chat-panel panel"><div className="panel-top"><div className="genie-avatar"><Bot size={19} /></div><div><strong>Genie is listening</strong><span><i className="live-dot" /> ready to explore</span></div><button className="icon-button"><Settings2 size={17} /></button></div><div className="messages" aria-live="polite">{messages.map((message, index) => <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} key={`${message.text}-${index}`} className={`message-row ${message.from}`}><div className="message-bubble">{message.from === 'genie' && <span className="message-spark">✦</span>}{message.text}</div></motion.div>)}{busy && <div className="message-row genie"><div className="message-bubble typing"><span /><span /><span /></div></div>}</div><div className="suggestion-row">{suggestions.map((suggestion) => <button key={suggestion} onClick={() => send(suggestion)}>{suggestion}</button>)}</div><form className="chat-input" onSubmit={(event) => { event.preventDefault(); void send() }}><input value={input} onChange={(event) => setInput(event.target.value)} placeholder="Tell Genie what you’re craving…" aria-label="Message Genie" /><button type="submit" disabled={!input.trim() || busy}><Send size={17} /></button></form></section><CartRail cart={cart} setPage={setPage} /></div>
+    <div className="genie-layout"><section className="chat-panel panel"><div className="panel-top"><div className="genie-avatar"><Bot size={19} /></div><div><strong>Genie is listening</strong><span><i className="live-dot" /> {activity || 'ready to explore'}</span></div><button className="icon-button"><Settings2 size={17} /></button></div><div className="messages" aria-live="polite">{messages.map((message, index) => <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} key={message.id ?? `${message.text}-${index}`} className={`message-row ${message.from}`}><div className="message-bubble">{message.from === 'genie' && <span className="message-spark">✦</span>}{message.text}</div></motion.div>)}{discovery.restaurants?.length ? <div className="message-bubble"><strong>Restaurant options</strong>{discovery.restaurants.map((restaurant) => <div key={restaurant.name}>• {restaurant.name} · {restaurant.cuisine} · {restaurant.eta_minutes ?? '—'} min</div>)}</div> : null}{discovery.dishes?.length ? <div className="message-bubble"><strong>Menu options</strong>{discovery.dishes.map((dish) => <div key={dish.name}>• {dish.name} · ₹{dish.price_inr} · spice {dish.spice_level}/5</div>)}</div> : null}{busy && <div className="message-row genie"><div className="message-bubble typing"><span /><span /><span /></div></div>}</div><div className="suggestion-row">{suggestions.map((suggestion) => <button key={suggestion} onClick={() => void send(suggestion)}>{suggestion}</button>)}</div><form className="chat-input" onSubmit={(event) => { event.preventDefault(); void send() }}><input value={input} onChange={(event) => setInput(event.target.value)} placeholder="Tell Genie what you’re craving…" aria-label="Message Genie" /><button type="submit" disabled={!input.trim() || busy}><Send size={17} /></button></form>{preview && <div className="confirmation-banner"><div><span className="eyebrow">Preview ready</span><strong>{preview.preview} · ₹{preview.total_inr}</strong></div><button className="primary-button" disabled={busy} onClick={() => void confirmOrder()}>Confirm order <ArrowUpRight size={15} /></button><button className="icon-button" onClick={() => setPreview(null)}><X size={16} /></button></div>}</section><CartRail cart={cart} setPage={setPage} /></div>
   </main>
+}
+
+function updateSessionMessage(setMessages: Dispatch<SetStateAction<ChatMessage[]>>) {
+  setMessages((current) => [...current, { from: 'genie', text: 'Your Twiggy session is no longer valid. Please sign in again.' }])
 }
 
 function CartRail({ cart, setPage }: { cart: Cart | null; setPage: (page: Page) => void }) {
@@ -181,4 +205,4 @@ function AuthDialog({ onClose, onSuccess }: { onClose: () => void; onSuccess: ()
 
 function Shell({ page, setPage, children, cart, onAuth }: { page: Page; setPage: (page: Page) => void; children: ReactNode; cart: Cart | null; onAuth: () => void }) { return <div className="shell"><header className="topbar"><button className="brand-button" onClick={() => setPage('home')}><Logo compact /></button><nav className="main-nav" aria-label="Main navigation">{(['genie', 'explore', 'orders'] as const).map((item) => <button className={page === item ? 'active' : ''} key={item} onClick={() => setPage(item)}><Icon page={item} /> {destinationMeta[item].label}</button>)}</nav><div className="top-actions"><button className="top-cart" onClick={() => setPage('cart')}><ShoppingBag size={17} /><span>{cart?.items.length ?? 0}</span></button><button className="profile-button" onClick={() => getToken() ? setPage('profile') : onAuth()}><span className="avatar-small">A</span><ChevronDown size={14} /></button></div></header>{children}<footer className="app-footer"><Logo compact /><span>made for the beautifully hungry</span><span>·</span><span>twiggy genie © 2026</span></footer></div> }
 
-export default function App() { const [page, setPage] = useState<Page>('home'); const [cart, setCart] = useState<Cart | null>(null); const [authOpen, setAuthOpen] = useState(false); const protectedPages = new Set<Page>(['genie', 'profile', 'orders', 'cart']); const navigate = (next: Page) => { if (protectedPages.has(next) && !getToken()) { setAuthOpen(true); return } setPage(next) }; useEffect(() => { if (getToken()) api.cart().then(setCart).catch(() => setCart(null)) }, []); const addToCart = async (dish: Dish) => { setCart(await api.addToCart(dish.id, 1)) }; const pageContent = page === 'home' ? <OrbitalHome onOpen={navigate} onAuth={() => setAuthOpen(true)} /> : page === 'genie' ? <GeniePage cart={cart} setPage={navigate} onAuth={() => setAuthOpen(true)} /> : page === 'explore' ? <ExplorePage setPage={navigate} onCart={addToCart} /> : page === 'profile' ? <ProfilePage /> : page === 'orders' ? <OrdersPage /> : <CartPage cart={cart} setCart={setCart} setPage={navigate} />; return <div className="app"><Ambient />{page === 'home' ? pageContent : <Shell page={page} setPage={navigate} cart={cart} onAuth={() => setAuthOpen(true)}>{pageContent}</Shell>}{authOpen && <AuthDialog onClose={() => setAuthOpen(false)} onSuccess={() => { setAuthOpen(false); setPage('profile') }} />}</div> }
+export default function App() { const [page, setPage] = useState<Page>('home'); const [cart, setCart] = useState<Cart | null>(null); const [authOpen, setAuthOpen] = useState(false); const protectedPages = new Set<Page>(['genie', 'profile', 'orders', 'cart']); const navigate = (next: Page) => { if (protectedPages.has(next) && !getToken()) { setAuthOpen(true); return } setPage(next) }; useEffect(() => { if (getToken()) api.cart().then(setCart).catch(() => setCart(null)) }, []); const addToCart = async (dish: Dish) => { setCart(await api.addToCart(dish.id, 1)) }; const pageContent = page === 'home' ? <OrbitalHome onOpen={navigate} onAuth={() => setAuthOpen(true)} /> : page === 'genie' ? <GeniePage cart={cart} setCart={setCart} setPage={navigate} onAuth={() => setAuthOpen(true)} /> : page === 'explore' ? <ExplorePage setPage={navigate} onCart={addToCart} /> : page === 'profile' ? <ProfilePage /> : page === 'orders' ? <OrdersPage /> : <CartPage cart={cart} setCart={setCart} setPage={navigate} />; return <div className="app"><Ambient />{page === 'home' ? pageContent : <Shell page={page} setPage={navigate} cart={cart} onAuth={() => setAuthOpen(true)}>{pageContent}</Shell>}{authOpen && <AuthDialog onClose={() => setAuthOpen(false)} onSuccess={() => { setAuthOpen(false); setPage('profile') }} />}</div> }
