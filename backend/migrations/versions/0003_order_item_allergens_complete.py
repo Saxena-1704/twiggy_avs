@@ -26,20 +26,26 @@ def upgrade() -> None:
         type_=sa.String(length=64),
         existing_nullable=False,
     )
-    # Backfill existing rows conservatively as false (unknown/incomplete),
-    # never as verified-safe, then drop the temporary server default so the
-    # schema matches the Python-side-only model default.
-    op.add_column(
-        "order_items",
-        sa.Column(
-            "allergens_complete",
-            sa.Boolean(),
-            nullable=False,
-            server_default=sa.text("false"),
-        ),
-    )
-    op.alter_column("order_items", "allergens_complete", server_default=None)
+    # 0001 creates order_items from current ORM metadata, which already includes
+    # allergens_complete. Only backfill legacy databases where the column is absent.
+    columns = {c["name"] for c in sa.inspect(op.get_bind()).get_columns("order_items")}
+    if "allergens_complete" not in columns:
+        # Backfill existing rows conservatively as false (unknown/incomplete),
+        # never as verified-safe, then drop the temporary server default so the
+        # schema matches the Python-side-only model default.
+        op.add_column(
+            "order_items",
+            sa.Column(
+                "allergens_complete",
+                sa.Boolean(),
+                nullable=False,
+                server_default=sa.text("false"),
+            ),
+        )
+        op.alter_column("order_items", "allergens_complete", server_default=None)
 
 
 def downgrade() -> None:
-    op.drop_column("order_items", "allergens_complete")
+    # allergens_complete is owned by 0001_initial; dropping it would break the
+    # model contract. The alembic_version widening is retained (harmless).
+    pass

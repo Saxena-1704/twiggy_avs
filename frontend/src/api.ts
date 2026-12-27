@@ -109,16 +109,32 @@ export const api = {
     if (!reader) return
     const decoder = new TextDecoder()
     let buffer = ''
+    const seenNonTokenFrames = new Set<string>()
+    const dispatch = (block: string) => {
+      const lines = block.split(/\r?\n/)
+      const event = lines.find((line) => line.startsWith('event:'))?.slice(6).trim()
+      const raw = lines.filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trimStart()).join('\n')
+      if (!event || !raw) return
+      let payload: unknown
+      try { payload = JSON.parse(raw) } catch { return }
+      // Retries/proxies may replay a complete control frame. Control events
+      // are safe to make idempotent here; token text is merged by the chat UI
+      // because repeated words can be legitimate output.
+      if (event !== 'token') {
+        const fingerprint = `${event}:${raw}`
+        if (seenNonTokenFrames.has(fingerprint)) return
+        seenNonTokenFrames.add(fingerprint)
+      }
+      onFrame(event, payload)
+    }
     while (true) {
       const { value, done } = await reader.read()
       buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done })
+      buffer = buffer.replace(/\r\n/g, '\n')
       const blocks = buffer.split('\n\n')
       buffer = blocks.pop() ?? ''
-      blocks.forEach((block) => {
-        const event = block.match(/^event: (.*)$/m)?.[1]
-        const raw = block.match(/^data: (.*)$/m)?.[1]
-        if (event && raw) onFrame(event, JSON.parse(raw))
-      })
+      blocks.forEach(dispatch)
+      if (done && buffer.trim()) dispatch(buffer)
       if (done) break
     }
   },

@@ -1,14 +1,15 @@
-import { useEffect, useMemo, useState, type CSSProperties, type Dispatch, type FormEvent, type ReactNode, type SetStateAction } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type Dispatch, type FormEvent, type ReactNode, type SetStateAction } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import {
-  ArrowUpRight, Bot, ChevronDown, ChevronRight, CircleUserRound, Clock3, Compass, Leaf,
+  ArrowUpRight, Bot, ChevronDown, ChevronRight, ChevronLeft, CircleUserRound, Clock3, Compass, Leaf,
   MapPin, MessageCircle, Minus, PackageCheck, Plus, Search, Send, Settings2, ShoppingBag,
   Sparkles, Star, Store, Utensils, X, Zap,
 } from 'lucide-react'
 import { api, ApiError, clearToken, getToken, setToken, type Cart, type Dish, type Order, type Profile, type Restaurant } from './api'
 
 type Page = 'home' | 'genie' | 'explore' | 'profile' | 'orders' | 'cart'
-type ChatMessage = { id?: string; from: 'genie' | 'you'; text: string; kind?: 'tool' }
+type DiscoveryData = { restaurant?: { name: string; cuisine?: string; rating?: number; eta_minutes?: number }; restaurants?: Array<{ name: string; cuisine: string; rating: number; eta_minutes?: number }>; dishes?: Array<{ name: string; price_inr: number; spice_level: number }> }
+type ChatMessage = { id?: string; from: 'genie' | 'you'; text: string; kind?: 'tool' | 'discovery'; discovery?: DiscoveryData }
 
 const palette = {
   coral: '#d94a36', mint: '#718d62', lilac: '#8c6b55', sky: '#4b7580', yellow: '#d99a32',
@@ -57,7 +58,7 @@ function Destination({ page, active, onOpen }: { page: Exclude<Page, 'home'>; ac
   </motion.button>
 }
 
-function OrbitalHome({ onOpen, onAuth }: { onOpen: (page: Page) => void; onAuth: () => void }) {
+function LegacyOrbitalHome({ onOpen, onAuth }: { onOpen: (page: Page) => void; onAuth: () => void }) {
   const [active, setActive] = useState<Page>('home')
   return <main className="home-stage">
     <div className="landing-headline" aria-label="Your cravings, well answered."><span className="headline-rule" /><span>Your cravings, well answered.</span><span className="headline-rule" /></div>
@@ -76,8 +77,65 @@ function OrbitalHome({ onOpen, onAuth }: { onOpen: (page: Page) => void; onAuth:
   </main>
 }
 
+function OrbitalHome({ onOpen, onAuth }: { onOpen: (page: Page) => void; onAuth: () => void }) {
+  const links: Array<{ page: Exclude<Page, 'home'>; label: string; note: string }> = [
+    { page: 'genie', label: 'Ask Genie', note: 'Describe the craving' },
+    { page: 'explore', label: 'Browse places', note: 'Find your next favourite' },
+    { page: 'orders', label: 'Track orders', note: 'See what is moving' },
+    { page: 'cart', label: 'Open your cart', note: 'Review before checkout' },
+  ]
+  return <main className="home-stage redesigned-home">
+    <header className="landing-top"><button className="brand-button" onClick={() => onOpen('home')} aria-label="Twiggy home"><Logo compact /></button><nav><button onClick={() => onOpen('explore')}>Explore</button><button onClick={() => onOpen('genie')}>Genie</button></nav><button className="home-auth" onClick={onAuth}>{getToken() ? <><CircleUserRound size={16} /> Account</> : <>Sign in <span>·</span> create account</>}</button></header>
+    <section className="landing-hero"><div className="hero-copy"><span className="eyebrow"><Sparkles size={13} /> food, with a little more thought</span><h1>Good food.<br /><em>Less deciding.</em></h1><p>Tell Twiggy what sounds good, what you want to spend, and what to avoid. Genie turns the messy middle into a meal you’ll actually look forward to.</p><div className="hero-actions"><button className="primary-button" onClick={() => onOpen('genie')}>Start with Genie <ArrowUpRight size={16} /></button><button className="ghost-button" onClick={() => onOpen('explore')}>Browse restaurants <ChevronRight size={16} /></button></div><div className="hero-proof"><span className="proof-avatars"><i>R</i><i>S</i><i>M</i></span><span><strong>Made for real appetites</strong><small>Six cities · thoughtful recommendations</small></span></div></div><div className="hero-visual"><div className="hero-image-main"><img src="https://images.unsplash.com/photo-1601050690117-94f5f6fa8bd7?auto=format&fit=crop&w=1100&q=90" alt="Colourful Indian food served on a table" /></div><div className="hero-float hero-float-top"><span className="float-icon"><Leaf size={15} /></span><span><strong>Diet-aware by default</strong><small>Your rules stay in the room.</small></span></div><div className="hero-float hero-float-bottom"><span className="float-kicker">Tonight’s tiny prompt</span><strong>“Something warm<br />but not predictable.”</strong><button onClick={() => onOpen('genie')}>Try it <ArrowUpRight size={13} /></button></div><span className="hero-stamp">TG<br /><small>since<br />2026</small></span></div></section>
+    <section className="landing-quicklinks"><div className="quicklinks-intro"><span className="eyebrow">Your shortcuts</span><h2>Pick a way in.</h2><p>The same Twiggy account, whichever mood you’re in.</p></div>{links.map((link, index) => <button className={`quicklink quicklink-${index}`} key={link.page} onClick={() => onOpen(link.page)}><span className="quicklink-index">0{index + 1}</span><span><strong>{link.label}</strong><small>{link.note}</small></span><ArrowUpRight size={16} /></button>)}</section>
+    <footer className="landing-footer"><Logo compact /><span>Six cities · one good little system</span><span>Privacy is part of the recipe.</span></footer>
+  </main>
+}
+
 function PageHeader({ eyebrow, title, subtitle, action }: { eyebrow: string; title: ReactNode; subtitle: string; action?: ReactNode }) {
   return <div className="page-header"><div><span className="eyebrow">{eyebrow}</span><h1>{title}</h1><p>{subtitle}</p></div>{action}</div>
+}
+
+function InlineChatText({ value }: { value: string }) {
+  const parts = value.split(/(\*\*.*?\*\*|`.*?`)/g).filter(Boolean)
+  return <>{parts.map((part, index) => part.startsWith('**') && part.endsWith('**') ? <strong key={index}>{part.slice(2, -2)}</strong> : part.startsWith('`') && part.endsWith('`') ? <code key={index}>{part.slice(1, -1)}</code> : <span key={index}>{part}</span>)}</>
+}
+
+function RichChatMessage({ text }: { text: string }) {
+  const lines = text.split(/\r?\n/)
+  const output: ReactNode[] = []
+  let index = 0
+  while (index < lines.length) {
+    const line = lines[index]
+    const tableLines: string[] = []
+    while (index < lines.length && lines[index].trim().includes('|')) { tableLines.push(lines[index]); index += 1 }
+    if (tableLines.length >= 2) {
+      const rows = tableLines.filter((row) => !/^\s*\|?\s*:?-{2,}/.test(row)).map((row) => row.split('|').map((cell) => cell.trim()).filter(Boolean))
+      output.push(<div className="chat-table" key={`table-${index}`}><div className="chat-table-head">{rows[0]?.map((cell, cellIndex) => <span key={cellIndex}><InlineChatText value={cell} /></span>)}</div>{rows.slice(1).map((row, rowIndex) => <div className="chat-table-row" key={rowIndex}>{row.map((cell, cellIndex) => <span key={cellIndex}><InlineChatText value={cell} /></span>)}</div>)}</div>)
+      continue
+    }
+    if (!line.trim()) { index += 1; continue }
+    const bullet = line.match(/^\s*[-*•]\s+(.*)$/)
+    const numbered = line.match(/^\s*(\d+)[.)]\s+(.*)$/)
+    if (bullet || numbered) {
+      const listItems: string[] = []
+      while (index < lines.length) {
+        const match = lines[index].match(/^\s*(?:[-*•]|\d+[.)])\s+(.*)$/)
+        if (!match) break
+        listItems.push(match[1]); index += 1
+      }
+      output.push(<ul className={numbered ? 'chat-list ordered' : 'chat-list'} key={`list-${index}`}>{listItems.map((item, itemIndex) => <li key={itemIndex}><InlineChatText value={item} /></li>)}</ul>)
+      continue
+    }
+    output.push(<p key={`line-${index}`}><InlineChatText value={line} /></p>)
+    index += 1
+  }
+  return <div className="rich-chat-message">{output}</div>
+}
+
+function DiscoveryMessage({ discovery }: { discovery: DiscoveryData }) {
+  const restaurant = discovery.restaurant
+  return <div className="discovery-card"><div className="discovery-heading"><span className="message-spark">✦</span><strong>{discovery.dishes?.length && restaurant ? `Dishes from ${restaurant.name}` : 'Fresh from the menu'}</strong><small>{restaurant ? `${restaurant.cuisine ?? 'Restaurant'} · ${restaurant.rating ?? '—'}★${restaurant.eta_minutes ? ` · ${restaurant.eta_minutes} min` : ''}` : 'Structured options from Genie'}</small></div>{discovery.restaurants?.length ? <div className="discovery-section"><span className="discovery-label">Restaurants</span>{discovery.restaurants.map((restaurantItem) => <div className="discovery-row" key={`${restaurantItem.name}-${restaurantItem.cuisine}`}><span><strong>{restaurantItem.name}</strong><small>{restaurantItem.cuisine} · {restaurantItem.rating}★</small></span><b>{restaurantItem.eta_minutes ?? '—'} min</b></div>)}</div> : null}{discovery.dishes?.length ? <div className="discovery-section"><span className="discovery-label">Menu items · {restaurant?.name ?? 'selected restaurant'}</span>{discovery.dishes.map((dish, index) => <div className="discovery-row" key={`${dish.name}-${dish.price_inr}-${index}`}><span><strong>{dish.name}</strong><small>Spice {dish.spice_level}/5</small></span><b>₹{dish.price_inr}</b></div>)}</div> : null}</div>
 }
 
 function GeniePage({ cart, setCart, setPage, onAuth }: { cart: Cart | null; setCart: (cart: Cart) => void; setPage: (page: Page) => void; onAuth: () => void }) {
@@ -86,7 +144,7 @@ function GeniePage({ cart, setCart, setPage, onAuth }: { cart: Cart | null; setC
   const [busy, setBusy] = useState(false)
   const [activity, setActivity] = useState('')
   const [preview, setPreview] = useState<{ confirmation_id: string; preview: string; total_inr: string; requires_high_value_ack: boolean; expires_at: string } | null>(null)
-  const [discovery, setDiscovery] = useState<{ restaurants?: Array<{ name: string; cuisine: string; rating: number; eta_minutes?: number }>; dishes?: Array<{ name: string; price_inr: number; spice_level: number }> }>({})
+  const turnLock = useRef(false)
   const conversationId = useMemo(() => crypto.randomUUID(), [])
 
   if (!getToken()) {
@@ -99,7 +157,18 @@ function GeniePage({ cart, setCart, setPage, onAuth }: { cart: Cart | null; setC
     let responseText = ''
     const updateResponse = (chunk: string, replace = false) => {
       if (!chunk) return
-      responseText = replace ? chunk : responseText + chunk
+      if (replace) {
+        if (responseText === chunk) return
+        responseText = chunk
+      } else {
+        // The agent can surface the same completion through both its custom
+        // stream and LangGraph's message stream. Treat cumulative chunks and
+        // repeated tails as idempotent so one turn renders exactly once.
+        if (chunk === responseText) return
+        if (chunk.startsWith(responseText)) responseText = chunk
+        else if (responseText.endsWith(chunk) && chunk.trim().length > 1) return
+        else responseText += chunk
+      }
       setMessages((current) => {
         const existing = current.findIndex((message) => message.id === responseId)
         if (existing < 0) return [...current, { id: responseId, from: 'genie', text: responseText }]
@@ -107,13 +176,16 @@ function GeniePage({ cart, setCart, setPage, onAuth }: { cart: Cart | null; setC
       })
     }
     await api.chat(body, (event, data) => {
-      const payload = data as { delta?: string; message?: string; text?: string; content?: string; summary?: { restaurants?: typeof discovery.restaurants; dishes?: typeof discovery.dishes }; name?: string; cart?: Cart; confirmation_id?: string; preview?: string; total_inr?: string; requires_high_value_ack?: boolean; expires_at?: string; order?: { id?: string; status?: string } }
+      const payload = data as { id?: string; delta?: string; message?: string; text?: string; content?: string; summary?: DiscoveryData; name?: string; cart?: Cart; confirmation_id?: string; preview?: string; total_inr?: string; requires_high_value_ack?: boolean; expires_at?: string; order?: { id?: string; status?: string } }
       if (event === 'token') updateResponse(payload.delta ?? payload.text ?? payload.content ?? '')
       if ((event === 'assistant' || event === 'message' || event === 'final') && !responseText) updateResponse(payload.message ?? payload.text ?? payload.content ?? '', true)
       if (event === 'tool_call') setActivity(`Genie is checking ${payload.name ?? 'the ordering tools'}…`)
       if (event === 'tool_result') {
         setActivity(`${payload.name ?? 'Tool'} completed`)
-        if (payload.summary?.restaurants || payload.summary?.dishes) setDiscovery({ restaurants: payload.summary.restaurants, dishes: payload.summary.dishes })
+        if (payload.summary?.restaurants || payload.summary?.dishes || payload.summary?.restaurant) {
+          const discoveryId = `discovery-${payload.id ?? crypto.randomUUID()}`
+          setMessages((current) => current.some((message) => message.id === discoveryId) ? current : [...current, { id: discoveryId, from: 'genie', text: '', kind: 'discovery', discovery: payload.summary }])
+        }
       }
       if (event === 'cart' && payload.cart) setCart(payload.cart)
       if (event === 'preview' && payload.confirmation_id) setPreview({ confirmation_id: payload.confirmation_id, preview: payload.preview ?? '', total_inr: payload.total_inr ?? '0.00', requires_high_value_ack: Boolean(payload.requires_high_value_ack), expires_at: payload.expires_at ?? '' })
@@ -122,27 +194,29 @@ function GeniePage({ cart, setCart, setPage, onAuth }: { cart: Cart | null; setC
   }
 
   const send = async (text = input) => {
-    if (!text.trim() || busy) return
+    if (!text.trim() || busy || turnLock.current) return
+    turnLock.current = true
     setInput(''); setBusy(true); setActivity('Genie is thinking…')
     try { await streamTurn({ conversation_id: conversationId, message: text }, true) }
     catch (err) {
       const apiError = err instanceof ApiError ? err : null
       if (apiError?.status === 401 || apiError?.status === 403) { clearToken(); updateSessionMessage(setMessages); onAuth() }
       else setMessages((current) => [...current, { from: 'genie', text: apiError?.message ?? 'Genie could not reach the ordering service. Please try again.' }])
-    } finally { setBusy(false); setActivity('') }
+    } finally { turnLock.current = false; setBusy(false); setActivity('') }
   }
 
   const confirmOrder = async () => {
-    if (!preview || busy) return
+    if (!preview || busy || turnLock.current) return
+    turnLock.current = true
     setBusy(true); setActivity('Submitting your confirmation…')
     try { await streamTurn({ conversation_id: conversationId, message: '', confirmation: { confirmation_id: preview.confirmation_id, approved: true, high_value_acknowledged: preview.requires_high_value_ack } }) }
     catch (err) { setMessages((current) => [...current, { from: 'genie', text: err instanceof Error ? err.message : 'The order could not be placed.' }]) }
-    finally { setBusy(false); setActivity('') }
+    finally { turnLock.current = false; setBusy(false); setActivity('') }
   }
 
   const suggestions = ['Something spicy, under ₹300', 'A Jain dinner for two', 'Surprise me with dessert']
   return <main className="app-page genie-page"><PageHeader eyebrow="Genie · your edible co-pilot" title={<>Say the thing.<br /><em>We’ll find the feeling.</em></>} subtitle="Natural language in. A thoughtful order out." action={<button className="soft-button" onClick={() => setPage('cart')}><ShoppingBag size={16} /> {cart?.items.length ?? 0} items</button>} />
-    <div className="genie-layout"><section className="chat-panel panel"><div className="panel-top"><div className="genie-avatar"><Bot size={19} /></div><div><strong>Genie is listening</strong><span><i className="live-dot" /> {activity || 'ready to explore'}</span></div><button className="icon-button"><Settings2 size={17} /></button></div><div className="messages" aria-live="polite">{messages.map((message, index) => <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} key={message.id ?? `${message.text}-${index}`} className={`message-row ${message.from}`}><div className="message-bubble">{message.from === 'genie' && <span className="message-spark">✦</span>}{message.text}</div></motion.div>)}{discovery.restaurants?.length ? <div className="message-bubble"><strong>Restaurant options</strong>{discovery.restaurants.map((restaurant) => <div key={restaurant.name}>• {restaurant.name} · {restaurant.cuisine} · {restaurant.eta_minutes ?? '—'} min</div>)}</div> : null}{discovery.dishes?.length ? <div className="message-bubble"><strong>Menu options</strong>{discovery.dishes.map((dish) => <div key={dish.name}>• {dish.name} · ₹{dish.price_inr} · spice {dish.spice_level}/5</div>)}</div> : null}{busy && <div className="message-row genie"><div className="message-bubble typing"><span /><span /><span /></div></div>}</div><div className="suggestion-row">{suggestions.map((suggestion) => <button key={suggestion} onClick={() => void send(suggestion)}>{suggestion}</button>)}</div><form className="chat-input" onSubmit={(event) => { event.preventDefault(); void send() }}><input value={input} onChange={(event) => setInput(event.target.value)} placeholder="Tell Genie what you’re craving…" aria-label="Message Genie" /><button type="submit" disabled={!input.trim() || busy}><Send size={17} /></button></form>{preview && <div className="confirmation-banner"><div><span className="eyebrow">Preview ready</span><strong>{preview.preview} · ₹{preview.total_inr}</strong></div><button className="primary-button" disabled={busy} onClick={() => void confirmOrder()}>Confirm order <ArrowUpRight size={15} /></button><button className="icon-button" onClick={() => setPreview(null)}><X size={16} /></button></div>}</section><CartRail cart={cart} setPage={setPage} /></div>
+    <div className="genie-layout"><section className="chat-panel panel"><div className="panel-top"><div className="genie-avatar"><Bot size={19} /></div><div><strong>Genie is listening</strong><span><i className="live-dot" /> {activity || 'ready to explore'}</span></div><div className="chat-panel-actions"><button className="soft-button leave-chat" type="button" onClick={() => setPage('explore')}><ChevronLeft size={15} /> Leave Genie</button><button className="icon-button" type="button" aria-label="Genie settings"><Settings2 size={17} /></button></div></div><div className="messages" aria-live="polite" aria-busy={busy}>{messages.map((message, index) => <motion.div initial={{ opacity: 0, y: 12 }} animate={{ opacity: 1, y: 0 }} key={message.id ?? `${message.from}-${message.text}-${index}`} className={`message-row ${message.from}`}>{message.kind === 'discovery' && message.discovery ? <DiscoveryMessage discovery={message.discovery} /> : <div className="message-bubble">{message.from === 'genie' && <span className="message-spark">✦</span>}{message.from === 'genie' ? <RichChatMessage text={message.text} /> : message.text}</div>}</motion.div>)}{busy && <div className="message-row genie"><div className="message-bubble typing"><span /><span /><span /></div></div>}</div><div className="suggestion-row">{suggestions.map((suggestion) => <button type="button" key={suggestion} onClick={() => void send(suggestion)} disabled={busy}>{suggestion}</button>)}</div><form className="chat-input" onSubmit={(event) => { event.preventDefault(); void send() }}><input value={input} onChange={(event) => setInput(event.target.value)} placeholder="Tell Genie what you’re craving…" aria-label="Message Genie" disabled={busy} /><button type="submit" disabled={!input.trim() || busy} aria-label="Send message"><Send size={17} /></button></form>{preview && <div className="confirmation-banner"><div><span className="eyebrow">Preview ready</span><strong>{preview.preview} · ₹{preview.total_inr}</strong></div><button className="primary-button" disabled={busy} onClick={() => void confirmOrder()}>Confirm order <ArrowUpRight size={15} /></button><button className="icon-button" type="button" onClick={() => setPreview(null)} aria-label="Dismiss preview"><X size={16} /></button></div>}</section><CartRail cart={cart} setPage={setPage} /></div>
   </main>
 }
 

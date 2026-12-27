@@ -1,0 +1,49 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: twiggy_genie
+      POSTGRES_USER: twiggy_app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U twiggy_app -d twiggy_genie"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  app:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file:
+      - backend/.env
+    environment:
+      DATASET_PATH: /app/twiggy_genie_v1_dataset
+      DB_RUNTIME_URL: postgresql+psycopg://twiggy_app:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@db:5432/twiggy_genie
+      DB_MIGRATION_URL: postgresql+psycopg://twiggy_app:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@db:5432/twiggy_genie
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2
+    ports:
+      - "8080:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - app
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:
