@@ -1,8 +1,16 @@
 {
   "rewrites": [
     {
+      "source": "/api/:path*",
+      "destination": "https://api.arannav.me/api/:path*"
+    },
+    {
       "source": "/mcp",
       "destination": "https://api.arannav.me/mcp"
+    },
+    {
+      "source": "/.well-known/:path*",
+      "destination": "https://api.arannav.me/.well-known/:path*"
     }
   ]
 }
